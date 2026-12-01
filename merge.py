@@ -10,7 +10,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """Only the configured source may receive the authentication header."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+urlopen = build_opener(NoRedirect()).open
 
 
 def fetch(source, token):
@@ -23,6 +33,9 @@ def fetch(source, token):
         return data
 
     first = page(1)
+    count = first["total_pages"]
+    if type(count) is not int or count < 0 or (count == 0 and first["total"] != 0):
+        raise ValueError(f"{source}: invalid page count")
     rows = list(first["items"])
     for number in range(2, first["total_pages"] + 1):
         data = page(number)
@@ -30,7 +43,8 @@ def fetch(source, token):
             raise ValueError(f"{source}: pagination changed")
         rows.extend(data["items"])
     key = "id" if source == "crm" else "code"
-    if len(rows) != first["total"] or len({row[key] for row in rows}) != len(rows):
+    ids = {row[key] for row in rows}
+    if None in ids or "" in ids or len(rows) != first["total"] or len(ids) != len(rows):
         raise ValueError(f"{source}: incomplete or repeated records")
     return rows
 
@@ -40,6 +54,8 @@ def phone(value):
     if not re.fullmatch(r"\+?[0-9() .-]+", text):
         return None
     digits = re.sub(r"[^0-9]", "", text)
+    if text.startswith("+") and not re.fullmatch(r"7[0-9]{10}", digits):
+        return None
     if re.fullmatch(r"(?:[78])?[0-9]{10}", digits):
         return "+7" + digits[-10:]
     return None
@@ -117,12 +133,25 @@ def report(crm, erp):
         clients.append(dict(name=latest.name,
                             phones=[v for k, v in contacts if k == "phone"],
                             emails=[v for k, v in contacts if k == "email"],
-                            amount=int(amount) if amount == amount.to_integral_value() else float(amount),
+                            amount=amount,
                             sources=sorted({r.key[0] for r in members})))
     clients.sort(key=lambda c: (c["name"], c["phones"], c["emails"], c["amount"], c["sources"]))
     return dict(clients=clients, stats=dict(crm_fetched=len(crm), erp_fetched=len(erp),
                 records_dropped=len(crm) + len(erp) - len(rows),
                 duplicates_merged=len(rows) - len(components), unique_clients=len(clients)))
+
+
+def encode_json(value):
+    """Serialize decimals as exact JSON numbers and escape strings with stdlib."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("amount must be finite")
+        return format(value, "f")
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k) + ":" + encode_json(v) for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(encode_json(item) for item in value) + "]"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
 def build(path, token):
@@ -132,7 +161,7 @@ def build(path, token):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         temporary = Path(tmp.name)
     try:
-        temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.write_text(encode_json(result) + "\n", encoding="utf-8")
         temporary.chmod(0o644)
         temporary.replace(path)
     finally:
