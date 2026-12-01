@@ -1,0 +1,4 @@
+.repowise/
+__pycache__/
+.env
+result.json
